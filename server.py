@@ -24,6 +24,19 @@ calibration.json and used on the next start.
 Recording (/record): saves the incoming signal to recordings/*.csv
 (t_us,adc_mV), the format train_and_save.py --rest/--tired reads.
 
+Per-user ownership: the mobile app authenticates baseline/record calls with
+Authorization: Bearer <Firebase ID token>. The server verifies the token with
+the Firebase Admin SDK and uses the *verified* uid (never a client-supplied
+string) to key storage: baselines as baselines/{device}_{uid}.json and
+recordings as recordings/{device}_{uid}_{label}_{ts}.csv. The device has one
+active_uid = the user who last claimed it with a baseline (last claim wins);
+live predictions use that user's baseline and /latest reports active_uid so
+each app can discard results that do not belong to the signed-in user.
+The built-in /view dashboard is the one exception: it has no Firebase sign-in
+of its own, so it sends X-User-Id: web, which is accepted unverified ONLY for
+that literal value (it is already gated behind the same X-API-Key as the
+ESP32, and is meant for local/developer use, not end users).
+
 Environment variables
     EOG_API_KEY    required. Shared secret, also put it in the ESP32 sketch.
     EOG_AMP_GAIN   BioAmp gain: electrode mV = ADC mV / gain. Required unless
@@ -34,6 +47,14 @@ Environment variables
                    and windows with a bad signal are not classified.
     EOG_BASELINE_S optional. Baseline length in seconds (default 120).
     EOG_INVERT     optional. 1 = flip the signal (use when blinks are downward dips).
+    REQUIRE_AUTH   optional, default true. Set to "false" only for local testing
+                   without Firebase credentials configured; it falls back to
+                   trusting X-User-Id directly (the old, spoofable behaviour).
+                   Must be true (or unset) in any deployment reachable by real users.
+    FIREBASE_CREDENTIALS / GOOGLE_APPLICATION_CREDENTIALS
+                   optional. Path to a Firebase service-account JSON key. If unset,
+                   the Firebase Admin SDK falls back to application-default
+                   credentials (e.g. already available on Cloud Run/GCP).
 
 Run:  uvicorn server:app --host 0.0.0.0 --port 8000
 """
@@ -163,24 +184,34 @@ class DeviceState:
         self.base_n = 0
         self.baseline = None                # {"medians": {...}, ...} once recorded
         self.base_error = None
+        self.active_uid = None              # user who claimed the device (last baseline)
+        self.baselines = {}                 # uid -> baseline for every user of this device
+        # recording owner
+        self.rec_uid = None
 
 
 _devices = {}
 _devices_lock = threading.Lock()
 
 
-def _baseline_path(device_id):
-    return BASELINE_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", device_id) + ".json")
+def _safe_name(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(value))
 
 
-def _save_baseline(device_id, baseline):
-    """Keep the baseline on disk; it belongs to this model's feature space."""
+def _baseline_path(device_id, user_id=None):
+    name = _safe_name(device_id) if user_id is None else f"{_safe_name(device_id)}_{_safe_name(user_id)}"
+    return BASELINE_DIR / (name + ".json")
+
+
+def _save_baseline(device_id, baseline, user_id):
+    """Keep one user's baseline on disk; it belongs to this model's feature space."""
     BASELINE_DIR.mkdir(exist_ok=True)
-    _baseline_path(device_id).write_text(json.dumps({**baseline, "model": MODEL_PATH.name}, indent=2))
+    _baseline_path(device_id, user_id).write_text(
+        json.dumps({**baseline, "user_id": user_id, "model": MODEL_PATH.name}, indent=2))
 
 
-def _load_baseline(device_id):
-    path = _baseline_path(device_id)
+def _load_baseline(device_id, user_id=None):
+    path = _baseline_path(device_id, user_id)
     if not (BASELINE_MODE and path.is_file()):
         return None
     try:
@@ -191,7 +222,8 @@ def _load_baseline(device_id):
     if b.get("model") != MODEL_PATH.name or set(b.get("medians", {})) != set(FEATURES):
         print(f"[server] ignoring {path.name}: recorded with another model")
         return None
-    print(f"[server] loaded the baseline of {device_id} from {path.name} "
+    who = f"{user_id}@{device_id}" if user_id else device_id
+    print(f"[server] loaded the baseline of {who} from {path.name} "
           f"(recorded {datetime.fromtimestamp(b['finished_at']):%Y-%m-%d %H:%M})")
     return b
 
@@ -201,7 +233,18 @@ def _get_device(device_id, create=True):
         if create:
             if device_id not in _devices:
                 dev = DeviceState()
-                dev.baseline = _load_baseline(device_id)
+                # every user's baseline for this device: baselines/{device}_{uid}.json
+                if BASELINE_MODE and BASELINE_DIR.is_dir():
+                    prefix = _safe_name(device_id) + "_"
+                    for path in sorted(BASELINE_DIR.glob(_safe_name(device_id) + "_*.json")):
+                        uid = path.stem[len(prefix):]
+                        b = _load_baseline(device_id, uid)
+                        if b is not None:
+                            dev.baselines[uid] = b
+                # legacy device-wide baseline stays usable until first claim
+                legacy = _load_baseline(device_id)
+                if legacy is not None:
+                    dev.baseline = legacy
                 _devices[device_id] = dev
             return _devices[device_id]
         dev = _devices.get(device_id)
@@ -213,6 +256,72 @@ def _get_device(device_id, create=True):
 def _check_key(key):
     if not key or not hmac.compare_digest(key.encode(), API_KEY.encode()):
         raise HTTPException(status_code=401, detail="invalid API key")
+
+
+# ── Firebase ID token verification ───────────────────────────────────────────
+# Replaces blindly trusting a client-supplied X-User-Id: without this, anyone
+# holding the shared X-API-Key could claim/read/overwrite any other user's
+# baseline just by sending their uid as a string (see docs/EOG_SERVER_INTEGRATION.md
+# and the audit that flagged this as Critical).
+try:
+    import firebase_admin
+    from firebase_admin import auth as fb_auth
+    from firebase_admin import credentials as fb_credentials
+except Exception:  # pragma: no cover - firebase-admin not installed
+    firebase_admin = None
+    fb_auth = None
+    fb_credentials = None
+
+REQUIRE_AUTH = os.environ.get("REQUIRE_AUTH", "true").strip().lower() not in ("0", "false", "no", "off")
+_firebase_init_lock = threading.Lock()
+
+
+def _init_firebase():
+    if firebase_admin is None:
+        raise RuntimeError("firebase-admin is not installed (pip install firebase-admin)")
+    with _firebase_init_lock:
+        if firebase_admin._apps:
+            return
+        cred_path = os.environ.get("FIREBASE_CREDENTIALS") or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+        firebase_admin.initialize_app(fb_credentials.Certificate(cred_path) if cred_path else None)
+
+
+def _verify_id_token(authorization: str) -> str:
+    """Authorization: Bearer <Firebase ID token> -> the verified uid, or raise 401."""
+    parts = authorization.split()
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        raise HTTPException(status_code=401, detail="Authorization header must be 'Bearer <token>'")
+    try:
+        _init_firebase()
+        decoded = fb_auth.verify_id_token(parts[1].strip())
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=401, detail=f"invalid or expired token: {e}") from e
+    uid = decoded.get("uid")
+    if not uid:
+        raise HTTPException(status_code=401, detail="token has no uid")
+    return _safe_name(uid)
+
+
+def _resolve_user_id(authorization, x_user_id) -> str:
+    """The caller's uid for baseline/record endpoints.
+
+    Authorization: Bearer <token> is verified against Firebase and always wins.
+    X-User-Id: web is accepted unverified, but ONLY that literal value, for the
+    built-in /view dashboard (it has no Firebase sign-in and is already gated by
+    the same X-API-Key as the ESP32). Everyone else must present a real token,
+    unless REQUIRE_AUTH=false for local testing.
+    """
+    if authorization:
+        return _verify_id_token(authorization)
+    if x_user_id == "web":
+        return "web"
+    if not REQUIRE_AUTH:
+        if not x_user_id or not 1 <= len(x_user_id) <= 128:
+            raise HTTPException(status_code=400, detail="X-User-Id header is required")
+        return _safe_name(x_user_id)
+    raise HTTPException(status_code=401, detail="Authorization: Bearer <Firebase ID token> is required")
 
 
 def _out_of_range(feats):
@@ -322,9 +431,9 @@ def _compute_calibration(adc_mv):
 def _close_recording(dev):
     if dev.rec_file is not None:
         dev.rec_file.close()
-    info = {"path": str(dev.rec_path), "label": dev.rec_label,
+    info = {"path": str(dev.rec_path), "label": dev.rec_label, "uid": dev.rec_uid,
             "seconds": dev.rec_n / FS, "gaps": dev.rec_gaps}
-    dev.rec_file = dev.rec_path = dev.rec_label = dev.rec_started = None
+    dev.rec_file = dev.rec_path = dev.rec_label = dev.rec_started = dev.rec_uid = None
     dev.rec_n = dev.rec_gaps = 0
     return info
 
@@ -404,9 +513,10 @@ async def ingest(
                 with _gain_lock:
                     gain = AMP_GAIN
                 dev.baseline, dev.base_error = _compute_baseline(data, gain)
-                if dev.baseline is not None:
+                if dev.baseline is not None and dev.active_uid is not None:
                     try:
-                        _save_baseline(x_device_id, dev.baseline)
+                        _save_baseline(x_device_id, dev.baseline, dev.active_uid)
+                        dev.baselines[dev.active_uid] = dev.baseline
                     except OSError as e:
                         print(f"[server] could not save the baseline: {e}")
 
@@ -459,7 +569,8 @@ def latest(device_id: str, limit: int = 1, x_api_key: str = Header(None)):
     limit = max(1, min(limit, HISTORY_LEN))
     with dev.lock:
         history = list(dev.history)[-limit:]
-        return {"device_id": device_id, "gaps": dev.gaps, "last_seen": dev.last_seen, "predictions": history}
+        return {"device_id": device_id, "gaps": dev.gaps, "last_seen": dev.last_seen,
+                "active_uid": dev.active_uid, "predictions": history}
 
 
 # ── Calibration ──────────────────────────────────────────────────────────────
@@ -500,46 +611,72 @@ def set_gain(value: float, x_api_key: str = Header(None)):
 
 # ── Personal baseline (baseline-relative models) ─────────────────────────────
 @app.post("/baseline/{device_id}/start")
-def baseline_start(device_id: str, x_api_key: str = Header(None)):
+def baseline_start(
+    device_id: str,
+    x_api_key: str = Header(None),
+    x_user_id: str = Header(None),
+    authorization: str = Header(None),
+):
     _check_key(x_api_key)
+    user_id = _resolve_user_id(authorization, x_user_id)
     if not BASELINE_MODE:
         raise HTTPException(status_code=400, detail="the loaded model is not baseline-relative")
     dev = _get_device(device_id, create=False)
     with dev.lock:
-        # a new baseline usually means a new person: drop the old one right away
-        dev.base_collect, dev.base_n, dev.baseline, dev.base_error = [], 0, None, None
-        _baseline_path(device_id).unlink(missing_ok=True)
-    return {"ok": True, "seconds": BASELINE_S}
+        # claiming the device: last claim wins, this user becomes the active one
+        dev.active_uid = user_id
+        dev.baseline = dev.baselines.get(user_id)
+        dev.base_collect, dev.base_n, dev.base_error = [], 0, None
+        _baseline_path(device_id, user_id).unlink(missing_ok=True)
+        dev.baselines.pop(user_id, None)
+    return {"ok": True, "seconds": BASELINE_S, "active_uid": user_id}
 
 
 @app.get("/baseline/{device_id}")
-def baseline_status(device_id: str, x_api_key: str = Header(None)):
+def baseline_status(
+    device_id: str,
+    x_api_key: str = Header(None),
+    x_user_id: str = Header(None),
+    authorization: str = Header(None),
+):
     _check_key(x_api_key)
+    user_id = _resolve_user_id(authorization, x_user_id)
     dev = _get_device(device_id, create=False)
     with dev.lock:
-        return {"enabled": BASELINE_MODE, "running": dev.base_collect is not None,
-                "collected_s": dev.base_n / FS, "total_s": BASELINE_S,
-                "baseline": dev.baseline, "error": dev.base_error}
+        is_active = dev.active_uid == user_id
+        collecting = is_active and dev.base_collect is not None
+        return {"enabled": BASELINE_MODE, "running": collecting,
+                "collected_s": dev.base_n / FS if collecting else 0.0, "total_s": BASELINE_S,
+                "baseline": dev.baselines.get(user_id),
+                "error": dev.base_error if is_active else None,
+                "active_uid": dev.active_uid}
 
 
 # ── Recording ────────────────────────────────────────────────────────────────
 @app.post("/record/{device_id}/start")
-def record_start(device_id: str, label: str, x_api_key: str = Header(None)):
+def record_start(
+    device_id: str,
+    label: str,
+    x_api_key: str = Header(None),
+    x_user_id: str = Header(None),
+    authorization: str = Header(None),
+):
     _check_key(x_api_key)
+    user_id = _resolve_user_id(authorization, x_user_id)
     if label not in ("rest", "tired"):
         raise HTTPException(status_code=400, detail="label must be 'rest' or 'tired'")
     dev = _get_device(device_id, create=False)
     RECORD_DIR.mkdir(exist_ok=True)
-    safe_dev = re.sub(r"[^A-Za-z0-9_-]", "_", device_id)
-    path = RECORD_DIR / f"{safe_dev}_{label}_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    path = RECORD_DIR / f"{_safe_name(device_id)}_{user_id}_{label}_{datetime.now():%Y%m%d_%H%M%S}.csv"
     with dev.lock:
         if dev.rec_file is not None:
             _close_recording(dev)
         dev.rec_file = open(path, "w", newline="")
         dev.rec_file.write("t_us,adc_mV\n")
         dev.rec_path, dev.rec_label, dev.rec_started = path, label, time.time()
+        dev.rec_uid = user_id
         dev.rec_n = dev.rec_gaps = 0
-    return {"ok": True, "path": str(path)}
+    return {"ok": True, "path": str(path), "user_id": user_id}
 
 
 @app.post("/record/{device_id}/stop")
@@ -558,8 +695,8 @@ def record_status(device_id: str, x_api_key: str = Header(None)):
     dev = _get_device(device_id, create=False)
     with dev.lock:
         recording = dev.rec_file is not None
-        current = ({"path": str(dev.rec_path), "label": dev.rec_label, "seconds": dev.rec_n / FS,
-                    "gaps": dev.rec_gaps} if recording else None)
+        current = ({"path": str(dev.rec_path), "label": dev.rec_label, "uid": dev.rec_uid,
+                    "seconds": dev.rec_n / FS, "gaps": dev.rec_gaps} if recording else None)
     files = sorted(RECORD_DIR.glob("*.csv")) if RECORD_DIR.is_dir() else []
     return {"recording": recording, "current": current,
             "files": [{"name": f.name, "kb": round(f.stat().st_size / 1024)} for f in files]}
@@ -642,7 +779,7 @@ VIEW_HTML = """<!doctype html>
 const q=new URLSearchParams(location.search), dev=q.get('device')||'esp32-01', key=q.get('key')||'';
 const D=encodeURIComponent(dev), $=id=>document.getElementById(id);
 $('dev').textContent=dev;
-const H={'X-API-Key':key};
+const H={'X-API-Key':key,'X-User-Id':'web'};
 async function api(p,method){const r=await fetch(p,{method:method||'GET',headers:H});
  const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(p+': '+(j.detail||('HTTP '+r.status)));return j;}
 function draw(v){

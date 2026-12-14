@@ -5,3 +5,4 @@ scipy
 pandas
 joblib
 scikit-learn==1.9.1  # must match the version eog_model.joblib was saved with
+firebase-admin>=6.2.0  # verifies Firebase ID tokens on /baseline and /record (see REQUIRE_AUTH in server.py)
